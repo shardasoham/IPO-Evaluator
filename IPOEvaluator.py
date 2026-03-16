@@ -1,4 +1,3 @@
-
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -24,18 +23,12 @@ plt.rcParams.update({
 
 # ── Regression coefficients ────────────────────────────────────────────────────
 
-# Model A orig: simple listing day (N=141, R2=0.623)
-MODEL_A_ORIG = {
+# Model A: Short Term Return (N=141, R2=0.623)
+# Significant: Subscription (p=0.000 ***), VIX (p=0.013 *)
+MODEL_A = {
     "intercept":    0.21058,
     "Subscription": 0.00453,   # *** p<0.001
     "VIX":         -0.00851,   # *   p<0.05
-}
-
-# Model A quality: quality-adjusted listing day (N=97, R2=0.722)
-MODEL_A_QUAL = {
-    "intercept":    -0.55108,
-    "Subscription":  0.00451,  # *** p<0.001
-    "VIX":          -0.01741,  # *** p<0.001
 }
 
 # Model B sub-formula: 1-Year Return (N=91, R2=0.295)
@@ -52,10 +45,14 @@ MODEL_B_3Y = {
     "D/E Ratio":  0.50757,     # .   p<0.10 (user-requested)
 }
 
-# Score normalisation ranges (calibrated from dataset return distribution)
+# Score normalisation ranges
+# Model A: -15% = 0/100, 0% = 20/100, 30% = 60/100, 60% = 100/100
+# Model B: calibrated against dataset blended return distribution
+#           low end ~60%, median ~270%, top ~480%
+#           -20% = 0/100 (floor), 250% = 100/100 (ceiling)
 RANGES = {
-    "listing":   (-0.30, 1.50),
-    "long_term": (-0.50, 5.00),   # blended 1Y/3Y midpoint range
+    "listing":   (-0.15, 0.60),
+    "long_term": (-0.20, 2.50),
 }
 
 VERDICTS = [
@@ -69,62 +66,46 @@ VERDICTS = [
 
 # ── Core formula functions ─────────────────────────────────────────────────────
 
-def compute_listing_score(inputs, weights):
+def compute_listing_score(inputs):
     """
-    Model A: Listing Day Gain — blended 40% orig + 60% quality.
-    inputs keys : Subscription, VIX
-    weights keys: Subscription, VIX  (apply to quality sub-formula)
-    Returns     : raw (decimal return), contributions (dict), score (0-100)
+    Model A: Short Term Return.
+    Formula: 0.21058 + 0.00453*Subscription - 0.00851*VIX
+    Bar chart shows the true contribution of each parameter in pp.
     """
     sub = inputs["Subscription"]
     vix = inputs["VIX"]
 
-    raw_orig = (MODEL_A_ORIG["intercept"]
-                + MODEL_A_ORIG["Subscription"] * sub
-                + MODEL_A_ORIG["VIX"]          * vix)
-
-    qual_map     = {"Subscription": MODEL_A_QUAL["Subscription"] * sub,
-                    "VIX":          MODEL_A_QUAL["VIX"]          * vix}
-    contributions = {k: v * weights[k] for k, v in qual_map.items()}
-    raw_qual     = MODEL_A_QUAL["intercept"] + sum(contributions.values())
-
-    raw = 0.4 * raw_orig + 0.6 * raw_qual
-    return raw, contributions, normalise(raw, *RANGES["listing"])
+    contributions = {
+        "Subscription": MODEL_A["Subscription"] * sub,
+        "VIX":          MODEL_A["VIX"]          * vix,
+    }
+    raw   = MODEL_A["intercept"] + sum(contributions.values())
+    score = normalise(raw, *RANGES["listing"])
+    return raw, contributions, score
 
 
-def compute_longterm_score(inputs, weights, blend_1y, blend_3y):
+def compute_longterm_score(inputs):
     """
-    Model B: Long-Term — blended 1-Year and 3-Year sub-formulas.
-    inputs keys : ROCE, D/E Ratio
-    weights keys: ROCE, D/E Ratio  (same weights applied to both sub-formulas)
-    blend_1y    : proportion of 1Y score in final blend (e.g. 0.5)
-    blend_3y    : proportion of 3Y score in final blend (e.g. 0.5)
-    Returns     : raw (decimal return), contributions (dict), score (0-100),
-                  raw_1y (float), raw_3y (float)
+    Model B: Long-Term Return (50% 1Y + 50% 3Y).
+    Formula: 0.5*(1Y intercept + ROCE_1y*ROCE + DE_1y*DE)
+           + 0.5*(3Y intercept + ROCE_3y*ROCE + DE_3y*DE)
+    Bar chart shows the true blended contribution of each parameter in pp.
     """
-    roce     = inputs["ROCE"]
-    de       = inputs["D/E Ratio"]
+    roce = inputs["ROCE"]
+    de   = inputs["D/E Ratio"]
 
-    # 1-Year sub-formula
-    map_1y   = {"ROCE": MODEL_B_1Y["ROCE"] * roce,
-                "D/E Ratio": MODEL_B_1Y["D/E Ratio"] * de}
-    cont_1y  = {k: v * weights[k] for k, v in map_1y.items()}
-    raw_1y   = MODEL_B_1Y["intercept"] + sum(cont_1y.values())
+    raw_1y = MODEL_B_1Y["intercept"] + MODEL_B_1Y["ROCE"]*roce + MODEL_B_1Y["D/E Ratio"]*de
+    raw_3y = MODEL_B_3Y["intercept"] + MODEL_B_3Y["ROCE"]*roce + MODEL_B_3Y["D/E Ratio"]*de
+    raw    = 0.5 * raw_1y + 0.5 * raw_3y
+    score  = normalise(raw, *RANGES["long_term"])
 
-    # 3-Year sub-formula
-    map_3y   = {"ROCE": MODEL_B_3Y["ROCE"] * roce,
-                "D/E Ratio": MODEL_B_3Y["D/E Ratio"] * de}
-    cont_3y  = {k: v * weights[k] for k, v in map_3y.items()}
-    raw_3y   = MODEL_B_3Y["intercept"] + sum(cont_3y.values())
-
-    # Blend
-    raw      = blend_1y * raw_1y + blend_3y * raw_3y
-
-    # Show blended contributions in chart
-    contributions = {k: blend_1y * cont_1y[k] + blend_3y * cont_3y[k]
-                     for k in cont_1y}
-
-    return raw, contributions, normalise(raw, *RANGES["long_term"]), raw_1y, raw_3y
+    contributions = {
+        "ROCE":      (MODEL_B_1Y["ROCE"]      * roce * 0.5 +
+                      MODEL_B_3Y["ROCE"]      * roce * 0.5),
+        "D/E Ratio": (MODEL_B_1Y["D/E Ratio"] * de   * 0.5 +
+                      MODEL_B_3Y["D/E Ratio"] * de   * 0.5),
+    }
+    return raw, contributions, score, raw_1y, raw_3y
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -158,34 +139,15 @@ def ask(prompt, dtype=float, allow_negative=True):
         except ValueError:
             print("    [!] Invalid — please enter a number.")
 
-def ask_weights(params_with_hints, model_name):
-    """
-    Prompt for integer weights per parameter. Repeats until sum == 100.
-    Returns dict of {param: proportion} e.g. {"ROCE": 0.7}
-    """
-    print("  Significance:  *** very strong  ** strong  * moderate  . marginal\n")
-    while True:
-        weights_raw = {}
-        for param, hint in params_with_hints:
-            weights_raw[param] = ask(f"  {param:<22} [{hint:^12}]  weight",
-                                     dtype=int, allow_negative=False)
-        total = sum(weights_raw.values())
-        if total == 100:
-            print(f"\n  Weights sum to 100.\n")
-            return {k: v / 100.0 for k, v in weights_raw.items()}
-        print(f"\n  [!] Weights sum to {total}, not 100. Re-enter {model_name} weights.\n")
-
-
 # ── Console output ─────────────────────────────────────────────────────────────
 
-def print_summary(results_a, results_b, blend_1y, blend_3y,
-                  raw_1y, raw_3y, score_1y, score_3y):
+def print_summary(results_a, results_b, raw_1y, raw_3y):
     print(f"\n{'='*62}")
     print("  RESULTS SUMMARY")
     print(f"{'='*62}")
     rows = []
-    for label, (raw, _, score) in [("Model A  Listing Day", results_a),
-                                    ("Model B  Long-Term",   results_b)]:
+    for label, (raw, _, score) in [("Model A  Short Term", results_a),
+                                    ("Model B  Long-Term",  results_b)]:
         verdict, _ = get_verdict(score)
         rows.append({"Model": label,
                      "Predicted Return": f"{raw*100:.1f}%",
@@ -194,22 +156,20 @@ def print_summary(results_a, results_b, blend_1y, blend_3y,
     print(pd.DataFrame(rows).set_index("Model").to_string())
 
     print(f"\n{'─'*62}")
-    print("  MODEL B BREAKDOWN")
+    print("  MODEL B  —  HORIZON BREAKDOWN")
     print(f"{'─'*62}")
-    print(f"  1-Year sub-score  ({int(blend_1y*100)}% weight):  "
-          f"{score_1y}/100  |  predicted {raw_1y*100:.1f}%")
-    print(f"  3-Year sub-score  ({int(blend_3y*100)}% weight):  "
-          f"{score_3y}/100  |  predicted {raw_3y*100:.1f}%")
+    print(f"  1-Year predicted return: {raw_1y*100:.1f}%")
+    print(f"  3-Year predicted return: {raw_3y*100:.1f}%")
 
     print(f"\n{'='*62}")
-    print("  PARAMETER CONTRIBUTIONS (weighted, percentage points)")
+    print("  PARAMETER CONTRIBUTIONS (true, percentage points)")
     print(f"{'='*62}")
     _, contribs_a, _ = results_a
     _, contribs_b, _ = results_b
     all_params = sorted(set(list(contribs_a.keys()) + list(contribs_b.keys())))
     rows2 = [{"Parameter": p,
-              "Model A (Listing)": f"{contribs_a.get(p,0)*100:+.3f}pp",
-              "Model B (LT)":      f"{contribs_b.get(p,0)*100:+.3f}pp"}
+              "Model A (ST)": f"{contribs_a.get(p,0)*100:+.3f}pp",
+              "Model B (LT)": f"{contribs_b.get(p,0)*100:+.3f}pp"}
              for p in all_params]
     print(pd.DataFrame(rows2).set_index("Parameter").to_string())
     print()
@@ -259,55 +219,45 @@ def draw_bars(ax, contributions, title):
 
 def draw_formula_a(ax, inputs, raw, score):
     i = inputs
-    raw_orig = (MODEL_A_ORIG["intercept"]
-                + MODEL_A_ORIG["Subscription"] * i["Subscription"]
-                + MODEL_A_ORIG["VIX"]          * i["VIX"])
-    raw_qual = (MODEL_A_QUAL["intercept"]
-                + MODEL_A_QUAL["Subscription"] * i["Subscription"]
-                + MODEL_A_QUAL["VIX"]          * i["VIX"])
+    contrib_sub = MODEL_A["Subscription"] * i["Subscription"]
+    contrib_vix = MODEL_A["VIX"]          * i["VIX"]
     lines = [
-        "Model A  —  Listing Day (40% orig + 60% quality)",
+        "Model A  —  Short Term Return",
         "",
-        "  orig    =  0.21058",
-        f"    + 0.00453 x {i['Subscription']:.0f}  [Subscription ***]",
-        f"    - 0.00851 x {i['VIX']:.1f}  [VIX *]",
-        f"  = {raw_orig:.4f}",
+        "  0.21058 (intercept)",
+        f"  + 0.00453 x {i['Subscription']:.0f}  =  {contrib_sub*100:+.2f}pp  [Subscription ***]",
+        f"  - 0.00851 x {i['VIX']:.1f}   =  {contrib_vix*100:+.2f}pp  [VIX *]",
         "",
-        "  quality = -0.55108",
-        f"    + 0.00451 x {i['Subscription']:.0f}  [Subscription ***]",
-        f"    - 0.01741 x {i['VIX']:.1f}  [VIX ***]",
-        f"  = {raw_qual:.4f}",
-        "",
-        f"  blended = 0.4 x {raw_orig:.4f} + 0.6 x {raw_qual:.4f}",
-        f"          = {raw:.4f}  ->  Score: {score}/100",
+        f"  Raw return: {raw*100:.2f}%",
+        f"  Score:      {score} / 100",
     ]
     ax.axis("off")
     ax.text(0.03, 0.97, "\n".join(lines), transform=ax.transAxes,
-            fontsize=8, va="top", ha="left", fontfamily="monospace", color="#333",
-            linespacing=1.8,
+            fontsize=8.5, va="top", ha="left", fontfamily="monospace", color="#333",
+            linespacing=1.9,
             bbox=dict(boxstyle="round,pad=0.6", facecolor="#f3f3f3",
                       edgecolor="#ddd", linewidth=0.8))
 
 
-def draw_formula_b(ax, inputs, raw, score, raw_1y, raw_3y, blend_1y, blend_3y):
+def draw_formula_b(ax, inputs, raw, score, raw_1y, raw_3y):
     i = inputs
+    contrib_roce = (MODEL_B_1Y["ROCE"]*i["ROCE"]*0.5 +
+                    MODEL_B_3Y["ROCE"]*i["ROCE"]*0.5)
+    contrib_de   = (MODEL_B_1Y["D/E Ratio"]*i["D/E Ratio"]*0.5 +
+                    MODEL_B_3Y["D/E Ratio"]*i["D/E Ratio"]*0.5)
     lines = [
-        f"Model B  —  Long-Term  ({int(blend_1y*100)}% 1Y + {int(blend_3y*100)}% 3Y)",
+        "Model B  —  Long-Term (50% 1Y + 50% 3Y)",
         "",
-        "  1-Year sub-formula:",
-        "    -0.03621",
-        f"    + 0.03786 x {i['ROCE']:.1f}  [ROCE ***]",
-        f"    + 0.28618 x {i['D/E Ratio']:.2f}  [D/E Ratio **]",
-        f"    = {raw_1y:.4f}",
+        f"  1Y: -0.03621 + 0.03786x{i['ROCE']:.1f} + 0.28618x{i['D/E Ratio']:.2f}",
+        f"    = {raw_1y*100:.2f}%",
+        f"  3Y:  0.7859  + 0.06674x{i['ROCE']:.1f} + 0.50757x{i['D/E Ratio']:.2f}",
+        f"    = {raw_3y*100:.2f}%",
         "",
-        "  3-Year sub-formula:",
-        "    +0.7859",
-        f"    + 0.06674 x {i['ROCE']:.1f}  [ROCE **]",
-        f"    + 0.50757 x {i['D/E Ratio']:.2f}  [D/E Ratio .]",
-        f"    = {raw_3y:.4f}",
+        f"  Blended return: {raw*100:.2f}%",
+        f"  Score:          {score} / 100",
         "",
-        f"  blended = {blend_1y} x {raw_1y:.4f} + {blend_3y} x {raw_3y:.4f}",
-        f"          = {raw:.4f}  ->  Score: {score}/100",
+        f"  ROCE contribution:      {contrib_roce*100:+.2f}pp  [***/**]",
+        f"  D/E Ratio contribution: {contrib_de*100:+.2f}pp  [** /. ]",
     ]
     ax.axis("off")
     ax.text(0.03, 0.97, "\n".join(lines), transform=ax.transAxes,
@@ -317,7 +267,7 @@ def draw_formula_b(ax, inputs, raw, score, raw_1y, raw_3y, blend_1y, blend_3y):
                       edgecolor="#ddd", linewidth=0.8))
 
 
-def plot_all(inputs, results_a, results_b, raw_1y, raw_3y, blend_1y, blend_3y):
+def plot_all(inputs, results_a, results_b, raw_1y, raw_3y):
     raw_a, contribs_a, score_a = results_a
     raw_b, contribs_b, score_b = results_b
     verdict_a, color_a = get_verdict(score_a)
@@ -325,27 +275,24 @@ def plot_all(inputs, results_a, results_b, raw_1y, raw_3y, blend_1y, blend_3y):
 
     fig = plt.figure(figsize=(16, 13), facecolor="#fafafa")
     fig.suptitle(
-        "IPO Scorer  |  Model A: Listing Day  |  Model B: Long-Term  "
+        "IPO Scorer  |  Model A: Short Term Return  |  Model B: Long-Term  "
         "|  409 Indian IPOs, FY2007-2024",
         fontsize=12, fontweight="bold", y=0.98, color="#222")
 
     outer = GridSpec(1, 2, figure=fig, wspace=0.42,
                      left=0.04, right=0.97, top=0.93, bottom=0.04)
 
-    # ── Model A column ────────────────────────────────────────────────────────
     inner_a = outer[0].subgridspec(3, 1, height_ratios=[1, 0.7, 1.5], hspace=0.55)
     draw_dial(fig.add_subplot(inner_a[0]), score_a, verdict_a, color_a,
-              f"Model A  —  Listing Day  |  {raw_a*100:.1f}%")
-    draw_bars(fig.add_subplot(inner_a[1]), contribs_a, "Weighted contributions")
+              f"Model A  —  Short Term Return  |  {raw_a*100:.1f}%")
+    draw_bars(fig.add_subplot(inner_a[1]), contribs_a, "True parameter contributions (pp)")
     draw_formula_a(fig.add_subplot(inner_a[2]), inputs, raw_a, score_a)
 
-    # ── Model B column ────────────────────────────────────────────────────────
     inner_b = outer[1].subgridspec(3, 1, height_ratios=[1, 0.7, 1.5], hspace=0.55)
     draw_dial(fig.add_subplot(inner_b[0]), score_b, verdict_b, color_b,
               f"Model B  —  Long-Term  |  {raw_b*100:.1f}%")
-    draw_bars(fig.add_subplot(inner_b[1]), contribs_b, "Weighted contributions")
-    draw_formula_b(fig.add_subplot(inner_b[2]), inputs, raw_b, score_b,
-                   raw_1y, raw_3y, blend_1y, blend_3y)
+    draw_bars(fig.add_subplot(inner_b[1]), contribs_b, "True parameter contributions (pp)")
+    draw_formula_b(fig.add_subplot(inner_b[2]), inputs, raw_b, score_b, raw_1y, raw_3y)
 
     plt.savefig("ipo_scorer_output.png", dpi=150,
                 bbox_inches="tight", facecolor="#fafafa")
@@ -357,10 +304,8 @@ def plot_all(inputs, results_a, results_b, raw_1y, raw_3y, blend_1y, blend_3y):
 
 def collect_inputs():
     """
-    Two models, four unique inputs total.
-
-    Model A (Listing Day) : Subscription, VIX
-    Model B (Long-Term)   : ROCE, D/E Ratio
+    Two models, four unique inputs. No weights — scores and bar charts
+    are driven purely by the regression coefficients.
     """
     print("\n")
     divider("=")
@@ -369,81 +314,43 @@ def collect_inputs():
     print("  Significant parameters only (p<0.05, plus D/E in 3Y by override)")
     divider("=")
     print()
-    print("  Model A  Listing Day  (blended 40% orig + 60% quality)")
-    print("    orig:    0.21058  + 0.00453*Sub  - 0.00851*VIX")
-    print("    quality: -0.55108 + 0.00451*Sub  - 0.01741*VIX")
+    print("  Model A  Short Term Return  (N=141, R2=0.623)")
+    print("    0.21058 + 0.00453*Subscription - 0.00851*VIX")
     print()
-    print("  Model B  Long-Term  (fixed 50% 1Y + 50% 3Y blend)")
+    print("  Model B  Long-Term  (50% 1Y + 50% 3Y)")
     print("    1Y:  -0.03621 + 0.03786*ROCE + 0.28618*D/E")
     print("    3Y:   0.7859  + 0.06674*ROCE + 0.50757*D/E")
     divider("-")
     print("  Enter values below. Decimals use a dot (e.g. 0.25).\n")
 
-    # ── Inputs ────────────────────────────────────────────────────────────────
     section("INPUTS  —  Model A: Subscription, VIX  |  Model B: ROCE, D/E Ratio")
     subscription = ask("Subscription (x)               e.g. 50",   allow_negative=False)
     vix          = ask("VIX at IPO date                e.g. 16.0", allow_negative=False)
     roce         = ask("ROCE (%)                       e.g. 18.0")
     de_ratio     = ask("D/E Ratio                      e.g. 0.50",  allow_negative=False)
 
-    inputs_listing = {"Subscription": subscription, "VIX":      vix}
+    inputs_listing = {"Subscription": subscription, "VIX":       vix}
     inputs_lt      = {"ROCE":         roce,          "D/E Ratio": de_ratio}
     inputs_display = {**inputs_listing, **inputs_lt}
 
-    # 1-Year and 3-Year are equally weighted at 50/50 (fixed)
-    blend_1y = 0.5
-    blend_3y = 0.5
-
-    # ── Weights ────────────────────────────────────────────────────────────────
-    section("PARAMETER WEIGHTS")
-    print("  Enter a weight (0-100) per parameter for each model.")
-    print("  Weights within each model must sum to 100.\n")
-
-    divider()
-    print("  MODEL A  —  Listing Day Gain")
-    print("  Weights apply to the quality sub-formula (60% of blend).")
-    divider()
-    w_listing = ask_weights([
-        ("Subscription", "*** p<0.001"),
-        ("VIX",          "*** p<0.001"),
-    ], "Model A")
-
-    divider()
-    print("  MODEL B  —  Long-Term")
-    print("  Same weights applied to both 1-Year and 3-Year sub-formulas.")
-    divider()
-    w_lt = ask_weights([
-        ("ROCE",      "*** / **   "),
-        ("D/E Ratio", "** / .     "),
-    ], "Model B")
-
-    return (inputs_listing, inputs_lt, inputs_display,
-            w_listing, w_lt, blend_1y, blend_3y)
+    return inputs_listing, inputs_lt, inputs_display
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def main():
-    (inputs_l, inputs_lt, inputs_display,
-     w_listing, w_lt, blend_1y, blend_3y) = collect_inputs()
+    inputs_l, inputs_lt, inputs_display = collect_inputs()
 
     section("RUNNING MODELS")
-    raw_a, contribs_a, score_a = compute_listing_score(inputs_l, w_listing)
-
-    raw_b, contribs_b, score_b, raw_1y, raw_3y = compute_longterm_score(
-        inputs_lt, w_lt, blend_1y, blend_3y)
-
-    score_1y = normalise(raw_1y, *RANGES["long_term"])
-    score_3y = normalise(raw_3y, *RANGES["long_term"])
+    raw_a, contribs_a, score_a = compute_listing_score(inputs_l)
+    raw_b, contribs_b, score_b, raw_1y, raw_3y = compute_longterm_score(inputs_lt)
 
     results_a = (raw_a, contribs_a, score_a)
     results_b = (raw_b, contribs_b, score_b)
 
-    print_summary(results_a, results_b, blend_1y, blend_3y,
-                  raw_1y, raw_3y, score_1y, score_3y)
+    print_summary(results_a, results_b, raw_1y, raw_3y)
     print("  Generating charts...")
-    plot_all(inputs_display, results_a, results_b,
-             raw_1y, raw_3y, blend_1y, blend_3y)
+    plot_all(inputs_display, results_a, results_b, raw_1y, raw_3y)
 
 
 if __name__ == "__main__":
